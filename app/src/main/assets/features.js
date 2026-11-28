@@ -931,3 +931,120 @@ function initBatchD(){
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBatchD);else initBatchD();
 })();
+
+/* Batch E — voice meal entry (JS side; native side is MealVoice in MainActivity). */
+(function(){
+"use strict";
+function bnToEnE(s){return String(s??"").replace(/[০-৯]/g,d=>"০১২৩৪৫৬৭৮৯".indexOf(d));}
+const bnNumberWords={"শূন্য":0,"এক":1,"দুই":2,"দুটো":2,"দুটি":2,"দু'টো":2,"একটা":1,"একটি":1,"তিন":3,"তিনটা":3,"তিনটি":3,"চার":4,"চারটা":4,"চারটি":4,"পাঁচ":5,"পাঁচটা":5,"পাঁচটি":5,"ছয়":6,"ছয়টা":6,"সাত":7,"সাতটা":7,"আট":8,"আটটা":8,"নয়":9,"নয়টা":9,"দশ":10,"আধা":0.5,"এগারো":11,"বারো":12,"তেরো":13,"চৌদ্দ":14,"পনেরো":15,"পনের":15,"ষোলো":16,"ষোল":16,"সতেরো":17,"সতের":17,"আঠারো":18,"আঠার":18,"উনিশ":19,"বিশ":20,"একুশ":21,"বাইশ":22,"তেইশ":23,"চব্বিশ":24,"পঁচিশ":25,"ছাব্বিশ":26,"সাতাশ":27,"আঠাশ":28,"ঊনত্রিশ":29,"ত্রিশ":30};
+function bnNumberWord(t){return Object.prototype.hasOwnProperty.call(bnNumberWords,t)?bnNumberWords[t]:null;}
+function findCustomerByName(name){
+ const q=String(name||"").trim().toLowerCase();if(!q)return null;
+ const list=(db.customers||[]).filter(c=>c.active!==false);
+ const ex=list.find(c=>String(c.name||"").trim().toLowerCase()===q);if(ex)return ex;
+ const cands=list.filter(c=>{const n=String(c.name||"").trim().toLowerCase();return n.startsWith(q)||n.includes(q);});
+ if(cands.length===1)return cands[0];
+ return null;
+}
+function parseVoiceText(text){
+ const t=bnToEnE(String(text||"")).toLowerCase();
+ const segs=t.split(/[,،、]+|\s+আর\s+|\s+এবং\s+/);
+ const rows=[],unknown=[];
+ const customers=(db.customers||[]).filter(c=>c.active!==false);
+ const nameKey=c=>String(c.name||"").trim().toLowerCase();
+ for(const seg of segs){
+  const tokens=seg.replace(/[।!?\.\\n]/g," ").split(/\s+/).filter(Boolean);
+  const entries=[];let cur={nameWords:[],count:null};
+  const flush=()=>{if(cur.nameWords.length)entries.push({name:cur.nameWords.join(" "),count:cur.count==null?1:cur.count});cur={nameWords:[],count:null};};
+  let i=0;
+  while(i<tokens.length){
+   const tok=tokens[i];
+   if(/^\d+(\.\d+)?$/.test(tok)){cur.count=Number(tok);i++;continue;}
+   const m2=tok.match(/^(\d+(?:\.\d+)?)(?:টা|টি|বেলা)$/);if(m2){cur.count=Number(m2[1]);i++;continue;}
+   const w=bnNumberWord(tok);if(w!=null){cur.count=w;i++;continue;}
+   if(["বেলা","মিল","টা","টি","আজ","খেয়েছে","খেয়েছি","দিন","জন্য","এর","তার","খাবে","খাবেন"].includes(tok)){i++;continue;}
+   let matched=null,mlen=0;
+   for(let k=3;k>=1;k--){const cand=tokens.slice(i,i+k).join(" ");if(customers.some(c=>nameKey(c)===cand)){matched=cand;mlen=k;break;}}
+   if(matched){if(cur.nameWords.length)flush();cur.nameWords=matched.split(" ");i+=mlen;continue;}
+   if(cur.nameWords.length&&cur.count!=null)flush();
+   cur.nameWords.push(tok);i++;
+  }
+  flush();
+  for(const e of entries){if(e.count===0)continue;const c=findCustomerByName(e.name);if(c)rows.push({cid:c.id,name:c.name,count:e.count});else unknown.push(e.name);}
+ }
+ const _byCid=new Map();for(const r of rows)_byCid.set(r.cid,r);
+ return {rows:[..._byCid.values()],unknown};
+}
+window.parseVoiceText=parseVoiceText;
+let voiceListening=false,voiceRec=null;
+function showVoiceListening(){
+ openModal('<div style="text-align:center;padding:10px 0"><div style="font-size:40px;margin-bottom:14px">🎙</div><h2>শুনছি…</h2><p class="hint">বলুন — যেমন: "রহিম ২, করিম ১" বা "সুমন দুই বেলা"।<br>শুধু আজকের ('+today()+') মিল বসবে।</p><button class="secondary" onclick="stopVoiceListening()">বাতিল</button></div>');
+}
+window.stopVoiceListening=function(){
+ voiceListening=false;
+ try{if(voiceRec){voiceRec.onresult=null;voiceRec.onerror=null;voiceRec.onend=null;voiceRec.stop();voiceRec=null;}}catch(e){}
+ try{if(window.MealVoice&&window.MealVoice.stopListening)window.MealVoice.stopListening();}catch(e){}
+ closeModal();
+};
+window.startVoiceEntry=function(){
+ if(window.MealVoice&&typeof window.MealVoice.startListening==="function"){
+  voiceListening=true;showVoiceListening();
+  try{window.MealVoice.startListening();}catch(e){voiceListening=false;closeModal();toast("ভয়েস চালু করা যায়নি। মাইক্রোফোনের অনুমতি দিন।");}
+  return;
+ }
+ const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(SR){
+  voiceListening=true;showVoiceListening();
+  try{
+   voiceRec=new SR();voiceRec.lang="bn-BD";voiceRec.interimResults=false;voiceRec.maxAlternatives=1;
+   voiceRec.onresult=e=>{voiceListening=false;voiceRec=null;let txt="";for(let i=0;i<e.results.length;i++)txt+=e.results[i][0].transcript+" ";window.__voiceResult(txt.trim());};
+   voiceRec.onerror=e=>{voiceRec=null;window.__voiceError(e.error||"শুনতে পারিনি");};
+   voiceRec.onend=()=>{if(voiceListening){voiceListening=false;voiceRec=null;closeModal();toast("কোনো কথা শোনা যায়নি। আবার চেষ্টা করুন।");}};
+   voiceRec.start();
+  }catch(e){voiceListening=false;voiceRec=null;closeModal();toast("ভয়েস চালু করা যায়নি।");}
+  return;
+ }
+ toast("এই ব্রাউজারে ভয়েস শোনা যায় না। ভয়েসে মিল লিখতে APK অ্যাপটি ব্যবহার করুন — সেখানে মাইক্রোফোনের অনুমতি দিলেই হবে।");
+};
+function voiceErrorText(m){
+ m=String(m||"");
+ if(m==="not-allowed"||m==="permission-denied"||m==="ERROR_INSUFFICIENT_PERMISSIONS")return "মাইক্রোফোনের অনুমতি দেওয়া হয়নি। ফোনের সেটিংসে অ্যাপের মাইক অনুমতি চালু করুন।";
+ if(m==="no-speech"||m==="ERROR_NO_MATCH"||m==="ERROR_SPEECH_TIMEOUT")return "কোনো কথা শোনা যায়নি। আবার বলুন।";
+ if(m==="network"||m==="ERROR_NETWORK"||m==="ERROR_NETWORK_TIMEOUT")return "স্পিচ সার্ভিসে পৌঁছানো যায়নি — ইন্টারনেট সংযোগ লাগতে পারে।";
+ if(m==="ERROR_SERVER")return "স্পিচ সার্ভিসে সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।";
+ if(m==="ERROR_RECOGNIZER_BUSY")return "ভয়েস শোনা এখন ব্যস্ত আছে। একটু পরে আবার চেষ্টা করুন।";
+ if(m==="not-available")return "এই ফোনে ভয়েস শোনার সুবিধা পাওয়া যায়নি।";
+ if(m.indexOf("ERROR_")===0)return "স্পিচ সার্ভিসে সমস্যা ("+m+")।";
+ return m||"অজানা সমস্যা";
+}
+window.__voiceResult=function(text){
+ voiceListening=false;
+ const p=parseVoiceText(text);
+ window.__voicePending=p;
+ const rowsHtml=p.rows.map(r=>'<div class="row between"><b>'+esc(r.name)+'</b><span>আজ '+bnFontNumber(r.count)+' বেলা</span></div>').join("")||'<p class="hint">কোনো কাস্টমারের নাম চেনা যায়নি</p>';
+ const unk=p.unknown.length?'<p class="hint">চিনতে পারিনি: '+esc([...new Set(p.unknown)].join(", "))+' — এদের নাম ঠিক করে আবার বলুন, অথবা হাতে লিখুন।</p>':"";
+ openModal("<h2>ভয়েসে শোনা গেল</h2><p class=\"hint\">\""+esc(text)+"\"</p><p class=\"hint\">তারিখ: আজ ("+today()+") — ভয়েসে সবসময় আজকের মিল বসে।</p>"+rowsHtml+unk+'<div class="actions"><button '+(p.rows.length?"":"disabled")+' onclick="saveVoiceMeals()">নিশ্চিত করুন — আজকের মিল সংরক্ষণ</button><button class="secondary" onclick="closeModal()">বাতিল</button></div><p class="hint">নিশ্চিত করলেই কেবল মিল সংরক্ষণ হবে।</p>');
+};
+window.__voiceError=function(msg){
+ if(!voiceListening)return;
+ voiceListening=false;closeModal();
+ toast("ভয়েস শোনা যায়নি: "+voiceErrorText(msg)+" আবার চেষ্টা করুন।");
+};
+window.saveVoiceMeals=function(){
+ const p=window.__voicePending;if(!p||!p.rows.length)return closeModal();
+ const date=today();
+ if(window.guardMonth&&window.guardMonth(date.slice(0,7),"আজকের মিল"))return;
+ let saved=0;const skipped=[];
+ for(const r of p.rows){
+  const c=(db.customers||[]).find(x=>String(x.id)===String(r.cid));if(!c)continue;
+  if(isPaused(c,date)){skipped.push(c.name+" (ছুটিতে)");continue;}
+  if(!db.meals[date])db.meals[date]={};
+  db.meals[date][c.id]=r.count;
+  if(!db.mealRates[date])db.mealRates[date]={};
+  if(db.mealRates[date][c.id]===undefined)db.mealRates[date][c.id]=Number(c.rate)||0;
+  saved++;
+ }
+ window.__voicePending=null;save();closeModal();
+ toast("ভয়েসে মিল সংরক্ষণ হয়েছে: "+saved+" জন"+(skipped.length?"। বাদ: "+skipped.join(", "):""));
+};
+})();
