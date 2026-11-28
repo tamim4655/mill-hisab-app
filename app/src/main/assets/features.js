@@ -460,3 +460,474 @@ function injectSheetUI(){
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",injectSheetUI);else injectSheetUI();
 })();
+
+/* Batch D — per-customer bill, CSV/XLSX import, edit payment/expense. */
+(function(){
+"use strict";
+const BN_M=["জানুয়ারি","ফেব্রুয়ারি","মার্চ","এপ্রিল","মে","জুন","জুলাই","আগস্ট","সেপ্টেম্বর","অক্টোবর","নভেম্বর","ডিসেম্বর"];
+const BN_WD=["রবি","সোম","মঙ্গল","বুধ","বৃহ","শুক্র","শনি"];
+function fmtMonthBn(m){return BN_M[+m.slice(5,7)-1]+" "+bnFontNumber(m.slice(0,4));}
+function wdName(y,m,d){return BN_WD[new Date(y,m-1,d).getDay()];}
+
+/* ---- per-customer bill ---- */
+function billData(cid,month){
+ month=month||monthNow();
+ const c=(db.customers||[]).find(x=>String(x.id)===String(cid))||(db.customers||[]).find(x=>x.active)||db.customers[0];
+ if(!c)return null;
+ const days=dim(month),arr=[];
+ for(let d=1;d<=days;d++){
+  const date=month+"-"+String(d).padStart(2,"0");
+  const ce=closedEntry(month);
+  const isSnap=!!(ce&&ce.daily&&Array.isArray(ce.daily[c.id]));
+  const isDef=isDefaultDay(date,c);
+  const meals=meal(date,c),rate=mealRate(date,c);
+  arr.push({d,wd:wdName(+month.slice(0,4),+month.slice(5,7),d),meals,isDef,isSnap,rate,amt:meals*rate});
+ }
+ const deps=(db.payments||[]).filter(p=>p.cid===c.id&&p.date.startsWith(month));
+ const paid=deps.reduce((s,x)=>s+Number(x.amount||0),0);
+ const totalMeals=arr.reduce((s,x)=>s+x.meals,0);
+ const bill=arr.reduce((s,x)=>s+x.amt,0);
+ const row=(data(month)||[]).find(r=>r.id===c.id);
+ const due=row?row.due:(bill-paid);
+ const prior=due-(bill-paid);
+ return {c,month,days:arr,totalMeals,bill,deps,paid,due,prior};
+}
+window.billData=billData;
+function renderBill(){
+ const box=document.getElementById("billContent");if(!box)return;
+ const sel=document.getElementById("billCustomer"),mi=document.getElementById("billMonth");
+ if(!sel||!mi)return;
+ if(!mi.value)mi.value=monthNow();
+ const cur=sel.value;
+ sel.innerHTML=(db.customers||[]).map(x=>'<option value="'+esc(x.id)+'"'+(String(x.id)===String(cur)?" selected":"")+'>'+esc(x.name)+'</option>').join("");
+ if(!sel.value&&db.customers.length)sel.value=db.customers[0].id;
+ const st=billData(sel.value,mi.value);
+ if(!st){box.innerHTML='<p class="hint">কোনো কাস্টমার নেই — আগে কাস্টমার যোগ করুন।</p>';return;}
+ const c=st.c,mm=bnFontNumber(st.month.slice(5,7));
+ const half=Math.ceil(st.days.length/2);
+ const mkRow=x=>'<tr><td>'+String(x.d).padStart(2,"0")+"/"+mm+'</td><td>'+x.wd+'</td><td>'+(x.isDef?bnFontNumber(x.meals)+" (ডিফল্ট)":(x.meals?bnFontNumber(x.meals):"০"))+'</td><td>'+(x.meals?money(x.amt):"–")+'</td></tr>';
+ const rows1=st.days.slice(0,half).map(mkRow).join(""),rows2=st.days.slice(half).map(mkRow).join("");
+ box.innerHTML='<div class="box" id="billPrint">'
+ +'<div style="text-align:center"><b style="font-size:18px">মিল হিসাব</b><br><span class="hint">মাসের বিল — '+fmtMonthBn(st.month)+'</span></div>'
+ +'<hr><p><b>'+esc(c.name)+'</b><br><span class="hint">দর '+money(c.rate)+' / মিল · ডিফল্ট ২ বেলা</span></p>'
+ +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><table><thead><tr><th>তারিখ</th><th>বার</th><th>মিল</th><th>টাকা</th></tr></thead><tbody>'+rows1+'</tbody></table>'
+ +'<table><thead><tr><th>তারিখ</th><th>বার</th><th>মিল</th><th>টাকা</th></tr></thead><tbody>'+rows2+'</tbody></table></div>'
+ +'<hr><p>মোট মিল: <b>'+bnFontNumber(st.totalMeals)+' বেলা</b></p>'
+ +'<p>মোট বিল: <b>'+money(st.bill)+'</b></p>'
+ +'<p>মোট জমা: <b>'+money(st.paid)+'</b></p>'
+ +st.deps.map(d=>'<p class="hint">　'+esc(d.date)+' · '+esc(d.method||"জমা")+' — '+money(d.amount)+'</p>').join("")
+ +(st.prior>0?'<p>আগের বাকি: <b>'+money(st.prior)+'</b></p>':"")
+ +(st.prior<0?'<p>আগের অগ্রিম: <b>'+money(-st.prior)+'</b></p>':"")
+ +'<p style="font-size:17px">'+(st.due>0?"মোট বাকি":st.due<0?"মোট অগ্রিম":"অবস্থা")+': <b>'+(st.due===0?"পরিশোধিত":money(Math.abs(st.due)))+'</b></p>'
+ +'<p class="hint">যে দিনের মিল আলাদা করে বসানো হয়নি, সেদিন ডিফল্ট ২ বেলা ধরা হয়েছে। কোনো ভুল থাকলে জানাবেন।</p></div>';
+}
+window.openBill=function(cid,month){
+ const sel=document.getElementById("billCustomer"),mi=document.getElementById("billMonth");
+ if(sel&&cid)sel.value=cid;
+ if(mi&&month)mi.value=month;
+ go("bill");renderBill();
+};
+const _renderD=window.render;
+window.render=function(){_renderD();renderBill();};
+
+/* ---- import helpers (ported from v9, adapted: no phone, meals object, payments) ---- */
+function bnToEn(s){return String(s??"").replace(/[০-৯]/g,d=>"০১২৩৪৫৬৭৮৯".indexOf(d));}
+function normHeader(h){return bnToEn(String(h||"")).trim().toLowerCase().replace(/\s+/g,"");}
+function colIndex(hs){for(let i=1;i<arguments.length;i++){const k=arguments[i];for(let j=0;j<hs.length;j++)if(hs[j]===k)return j;}return -1;}
+function isHeaderRow(row){const hs=row.map(normHeader);return hs.some(h=>["নাম","name","customer","কাস্টমার","তারিখ","date","মিল","meal","টাকা","amount","খাত","title","মোবাইল","phone","দাম","rate","অগ্রিম","advance","বিবরণ","note","পরিমাণ"].includes(h));}
+function isDateStr(s){if(!/^\d{4}-\d{2}-\d{2}$/.test(s))return false;const d=new Date(s+"T00:00:00");return !isNaN(d)&&d.toISOString().slice(0,10)===s;}
+function parseDateFlex(s){
+ s=bnToEn(String(s||"")).trim();if(!s)return "";
+ if(/^\d{4}-\d{2}-\d{2}$/.test(s))return isDateStr(s)?s:"";
+ const m=s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2}|\d{4})$/);
+ if(m){const a=Number(m[1]),b=Number(m[2]),y=m[3].length===2?(Number(m[3])<=69?2000+Number(m[3]):1900+Number(m[3])):Number(m[3]);let day,month;if(a>12&&b<=12){day=a;month=b;}else if(b>12&&a<=12){day=b;month=a;}else if(a<=12&&b<=12){day=a;month=b;}else return "";const iso=y+"-"+String(month).padStart(2,"0")+"-"+String(day).padStart(2,"0");return isDateStr(iso)?iso:"";}
+ if(/^\d{5}$/.test(s)){const n=Number(s);if(n>20000&&n<80000){const d=new Date(Date.UTC(1899,11,30)+n*86400000);return d.toISOString().slice(0,10);}}
+ return "";
+}
+function parseCSV(text){let rows=[],row=[],cur="",q=false;for(let i=0;i<text.length;i++){let ch=text[i];if(q){if(ch==='"'){if(text[i+1]==='"'){cur+='"';i++;}else q=false}else cur+=ch}else if(ch==='"')q=true;else if(ch===","){row.push(cur);cur="";}else if(ch==="\n"||ch==="\r"){if(ch==="\r"&&text[i+1]==="\n")i++;row.push(cur);cur="";if(row.length>1||row[0]!=="")rows.push(row);row=[];}else cur+=ch;}if(cur!==""||row.length){row.push(cur);rows.push(row);}return rows;}
+function detectSheetType(rows){
+ if(!rows||!rows.length)return "";
+ const hs=rows[0].map(normHeader);
+ const has=function(){for(let i=0;i<arguments.length;i++)if(hs.includes(arguments[i]))return true;return false;};
+ if(has("নাম","name")&&has("দাম","rate","প্রতিমিলেরদাম","মিলেরদাম"))return "customers";
+ if(has("খাত","title","category")&&has("তারিখ","date"))return "expenses";
+ if(has("মিল","meal"))return "meals";
+ if(has("নাম","name")&&has("তারিখ","date")&&has("টাকা","amount","পরিমাণ"))return "deposits";
+ if(has("নাম","name")&&has("তারিখ","date"))return "meals";
+ if(has("তারিখ","date")&&has("টাকা","amount")&&!has("নাম","name"))return "expenses";
+ return "";
+}
+function matchSheetName(name){
+ const n=String(name||"").trim().toLowerCase();
+ if(["customers","customer","কাস্টমার","কাস্টমারস"].includes(n))return "customers";
+ if(["meals","meal","মিল"].includes(n))return "meals";
+ if(["deposits","deposit","জমা"].includes(n))return "deposits";
+ if(["expenses","expense","খরচ"].includes(n))return "expenses";
+ return "";
+}
+function classifySheets(named){
+ const out={};
+ for(const name of Object.keys(named)){
+  const rows=named[name];if(!rows||!rows.length)continue;
+  const type=matchSheetName(name)||detectSheetType(rows);
+  if(type&&!out[type])out[type]=rows;
+ }
+ return out;
+}
+async function inflateRaw(comp){
+ if(typeof DecompressionStream==="undefined")throw new Error("no-deflate");
+ const ds=new DecompressionStream("deflate-raw");
+ const writer=ds.writable.getWriter();
+ await writer.write(comp);await writer.close();
+ const reader=ds.readable.getReader();
+ const chunks=[];let total=0;
+ while(true){const r=await reader.read();if(r.done)break;chunks.push(r.value);total+=r.value.length;}
+ const out=new Uint8Array(total);let o=0;for(const c of chunks){out.set(c,o);o+=c.length;}
+ return out;
+}
+async function unzipXlsx(buf){
+ const dv=new DataView(buf);
+ let eocd=-1;
+ for(let i=buf.byteLength-22;i>=0;i--){if(dv.getUint32(i,true)===0x06054b50){eocd=i;break;}}
+ if(eocd<0)throw new Error("zip-not-found");
+ const cdCount=dv.getUint16(eocd+10,true),cdOffset=dv.getUint32(eocd+16,true);
+ const files=new Map();let p=cdOffset;
+ for(let n=0;n<cdCount;n++){
+  if(dv.getUint32(p,true)!==0x02014b50)break;
+  const method=dv.getUint16(p+10,true),csize=dv.getUint32(p+20,true);
+  const nameLen=dv.getUint16(p+28,true),extraLen=dv.getUint16(p+30,true),commentLen=dv.getUint16(p+32,true);
+  const lhOffset=dv.getUint32(p+42,true);
+  const name=new TextDecoder().decode(new Uint8Array(buf,p+46,nameLen));
+  const lNameLen=dv.getUint16(lhOffset+26,true),lExtraLen=dv.getUint16(lhOffset+28,true);
+  const dataStart=lhOffset+30+lNameLen+lExtraLen;
+  const comp=new Uint8Array(buf,dataStart,csize);
+  let data;
+  if(method===0)data=comp;
+  else if(method===8)data=await inflateRaw(comp);
+  else throw new Error("zip-method-"+method);
+  files.set(name,data);
+  p+=46+nameLen+extraLen+commentLen;
+ }
+ return files;
+}
+function colToIndex(letters){let n=0;for(const ch of letters)n=n*26+(ch.charCodeAt(0)-64);return n-1;}
+function xlsxSheetToRows(xmlText,shared){
+ const doc=new DOMParser().parseFromString(xmlText,"text/xml");
+ const rows=[];
+ doc.querySelectorAll("sheetData row").forEach(rowEl=>{
+  const cells=[];let colIdx=0;
+  rowEl.querySelectorAll("c").forEach(c=>{
+   const r=c.getAttribute("r")||"";
+   const m=r.match(/^([A-Z]+)/);const idx=m?colToIndex(m[1]):colIdx;
+   while(cells.length<idx)cells.push("");
+   const t=c.getAttribute("t");
+   const vEl=c.querySelector("v"),isEl=c.querySelector("is t");
+   let val="";
+   if(t==="s"&&vEl)val=shared[Number(vEl.textContent)]||"";
+   else if(t==="inlineStr"&&isEl)val=isEl.textContent;
+   else if(vEl)val=vEl.textContent;
+   cells[idx]=val;colIdx=idx+1;
+  });
+  rows.push(cells);
+ });
+ return rows;
+}
+async function parseXLSX(arrayBuffer){
+ const files=await unzipXlsx(arrayBuffer);
+ const wbXml=files.get("xl/workbook.xml");if(!wbXml)throw new Error("no-workbook");
+ const wbDoc=new DOMParser().parseFromString(new TextDecoder().decode(wbXml),"text/xml");
+ const relMap={};
+ if(files.has("xl/_rels/workbook.xml.rels")){
+  const relsDoc=new DOMParser().parseFromString(new TextDecoder().decode(files.get("xl/_rels/workbook.xml.rels")),"text/xml");
+  relsDoc.querySelectorAll("Relationship").forEach(r=>{relMap[r.getAttribute("Id")]=r.getAttribute("Target");});
+ }
+ const shared=[];
+ if(files.has("xl/sharedStrings.xml")){
+  const ssDoc=new DOMParser().parseFromString(new TextDecoder().decode(files.get("xl/sharedStrings.xml")),"text/xml");
+  ssDoc.querySelectorAll("si").forEach(si=>{let t="";si.querySelectorAll("t").forEach(x=>t+=x.textContent);shared.push(t);});
+ }
+ const sheets={};
+ wbDoc.querySelectorAll("sheet").forEach(sh=>{
+  const name=sh.getAttribute("name")||"";
+  const rid=sh.getAttribute("r:id")||sh.getAttribute("id")||"";
+  const target=relMap[rid]||"";
+  if(!target)return;
+  const tt=target.replace(/^\//,"");
+  const path=tt.startsWith("xl/")?tt:"xl/"+tt;
+  const xml=files.get(path);if(!xml)return;
+  sheets[name]=xlsxSheetToRows(new TextDecoder().decode(xml),shared);
+ });
+ return sheets;
+}
+window.parseCSV=parseCSV;
+window.parseXLSX=parseXLSX;
+window.detectSheetType=detectSheetType;
+window.classifySheets=classifySheets;
+
+function buildImportPreview(sheets){
+ const p={customers:{add:[],update:[],skip:[]},meals:{add:[],replace:[],skip:[]},deposits:{add:[],skip:[]},expenses:{add:[],skip:[]}};
+ const custMap=new Map();
+ (db.customers||[]).forEach(c=>{if(c.active!==false)custMap.set(String(c.name||"").trim().toLowerCase(),c);});
+ const seenMeal=new Set();
+ Object.keys(db.meals||{}).forEach(date=>{Object.keys(db.meals[date]||{}).forEach(cid=>seenMeal.add(cid+"|"+date));});
+ function findForImport(name){
+  const n=String(name||"").trim().toLowerCase();
+  for(const v of custMap.values()){if(String(v.name||"").trim().toLowerCase()===n)return v;}
+  return null;
+ }
+ function importFuzzyExists(name){
+  const n=String(name||"").trim().toLowerCase();if(!n)return false;
+  return (db.customers||[]).some(c=>c.active!==false&&String(c.name||"").trim().toLowerCase()!==n&&(String(c.name||"").trim().toLowerCase().startsWith(n)||String(c.name||"").trim().toLowerCase().includes(n)));
+ }
+ let newCustN=0;
+ if(sheets.customers){
+  const rows=sheets.customers.slice();
+  const hasHeader=rows.length&&isHeaderRow(rows[0]);
+  const hs=hasHeader?rows.shift().map(normHeader):null;
+  const ci={name:hs?colIndex(hs,"নাম","name","কাস্টমার","customer"):0,rate:hs?colIndex(hs,"দাম","rate","প্রতিমিলেরদাম","মিলেরদাম"):1,advance:hs?colIndex(hs,"অগ্রিম","advance","আগেরবাকি"):2};
+  for(const row of rows){
+   if(!row||row.every(x=>String(x??"").trim()===""))continue;
+   const name=String(row[ci.name]??"").trim();
+   if(!name){p.customers.skip.push({row:row.join(", "),reason:"নাম নেই"});continue;}
+   const rateRaw=ci.rate>=0?bnToEn(String(row[ci.rate]??"")).trim():"";
+   const rate=rateRaw===""?NaN:Number(rateRaw);
+   if(!Number.isFinite(rate)||rate<=0){p.customers.skip.push({row:row.join(", "),reason:"দাম সঠিক নয়"});continue;}
+   const advRaw=ci.advance>=0?bnToEn(String(row[ci.advance]??"")).trim():"";
+   const adv=advRaw===""?0:Number(advRaw);
+   if(!Number.isFinite(adv)){p.customers.skip.push({row:row.join(", "),reason:"অগ্রিমের পরিমাণ সঠিক নয়"});continue;}
+   const key=name.toLowerCase();
+   const ex=custMap.get(key);
+   if(ex&&!ex.__new){p.customers.update.push({id:ex.id,name,rate,oldDue:adv});}
+   else if(ex&&ex.__new){ex.rate=rate;ex.openingDue=adv;}
+   else{const nc={id:"C"+Date.now()+"_"+(newCustN++),name,rate,openingDue:adv,active:true,startDate:today(),__new:true};p.customers.add.push(nc);custMap.set(key,nc);}
+  }
+ }
+ if(sheets.meals){
+  const rows=sheets.meals.slice();
+  const hasHeader=rows.length&&isHeaderRow(rows[0]);
+  const hs=hasHeader?rows.shift().map(normHeader):null;
+  const mi={name:hs?colIndex(hs,"নাম","name","কাস্টমার","customer"):0,date:hs?colIndex(hs,"তারিখ","date"):1,count:hs?colIndex(hs,"মিল","meal","count"):2};
+  for(const row of rows){
+   if(!row||row.every(x=>String(x??"").trim()===""))continue;
+   const name=String(row[mi.name]??"").trim();
+   const date=parseDateFlex(row[mi.date]);
+   const cnt=Number(bnToEn(String(row[mi.count]??"")).trim());
+   if(!name){p.meals.skip.push({row:row.join(", "),reason:"নাম নেই"});continue;}
+   const c=findForImport(name);
+   if(!c){p.meals.skip.push({row:row.join(", "),reason:importFuzzyExists(name)?"নাম হুবহু মেলেনি — পুরো নাম লিখুন":"কাস্টমার মেলেনি"});continue;}
+   if(!date){p.meals.skip.push({row:row.join(", "),reason:"তারিখ সঠিক নয়"});continue;}
+   if(!Number.isFinite(cnt)||cnt<0){p.meals.skip.push({row:row.join(", "),reason:"মিলের সংখ্যা সঠিক নয়"});continue;}
+   if(isMonthClosed(date.slice(0,7))){p.meals.skip.push({row:row.join(", "),reason:"মাস বন্ধ আছে"});continue;}
+   if(isPaused(c,date)){p.meals.skip.push({row:row.join(", "),reason:"ওই তারিখে ছুটিতে আছে"});continue;}
+   const key=c.id+"|"+date;
+   if(seenMeal.has(key))p.meals.replace.push({cid:c.id,name:c.name,date,count:cnt});
+   else{p.meals.add.push({cid:c.id,name:c.name,date,count:cnt});seenMeal.add(key);}
+  }
+ }
+ if(sheets.deposits){
+  const rows=sheets.deposits.slice();
+  const hasHeader=rows.length&&isHeaderRow(rows[0]);
+  const hs=hasHeader?rows.shift().map(normHeader):null;
+  const di={name:hs?colIndex(hs,"নাম","name","কাস্টমার","customer"):0,date:hs?colIndex(hs,"তারিখ","date"):1,amount:hs?colIndex(hs,"টাকা","amount","পরিমাণ"):2,note:hs?colIndex(hs,"বিবরণ","note","বিবরন","পদ্ধতি","method"):-1};
+  for(const row of rows){
+   if(!row||row.every(x=>String(x??"").trim()===""))continue;
+   const name=String(row[di.name]??"").trim();
+   const date=parseDateFlex(row[di.date]);
+   const amt=Number(bnToEn(String(row[di.amount]??"")).trim());
+   if(!name){p.deposits.skip.push({row:row.join(", "),reason:"নাম নেই"});continue;}
+   const c=findForImport(name);
+   if(!c){p.deposits.skip.push({row:row.join(", "),reason:importFuzzyExists(name)?"নাম হুবহু মেলেনি — পুরো নাম লিখুন":"কাস্টমার মেলেনি"});continue;}
+   if(!date){p.deposits.skip.push({row:row.join(", "),reason:"তারিখ সঠিক নয়"});continue;}
+   if(!Number.isFinite(amt)||amt<=0){p.deposits.skip.push({row:row.join(", "),reason:"টাকার পরিমাণ সঠিক নয়"});continue;}
+   if(isMonthClosed(date.slice(0,7))){p.deposits.skip.push({row:row.join(", "),reason:"মাস বন্ধ আছে"});continue;}
+   const note=di.note>=0?String(row[di.note]??"").trim():"";
+   const method=["নগদ","বিকাশ","ব্যাংক","অন্যান্য"].includes(note)?note:"নগদ";
+   p.deposits.add.push({cid:c.id,name:c.name,date,amount:amt,method});
+  }
+ }
+ if(sheets.expenses){
+  const rows=sheets.expenses.slice();
+  const hasHeader=rows.length&&isHeaderRow(rows[0]);
+  const hs=hasHeader?rows.shift().map(normHeader):null;
+  const ei={date:hs?colIndex(hs,"তারিখ","date"):0,title:hs?colIndex(hs,"খাত","title","category"):1,amount:hs?colIndex(hs,"টাকা","amount","পরিমাণ"):2,note:hs?colIndex(hs,"বিবরণ","note","বিবরন"):-1};
+  const KNOWN_CAT=["বাজার","চাল-ডাল","মাছ-মাংস","গ্যাস","বিদ্যুৎ","ভাড়া","অন্যান্য"];
+  for(const row of rows){
+   if(!row||row.every(x=>String(x??"").trim()===""))continue;
+   const date=parseDateFlex(row[ei.date]);
+   const title=String(row[ei.title]??"").trim();
+   const amt=Number(bnToEn(String(row[ei.amount]??"")).trim());
+   if(!date){p.expenses.skip.push({row:row.join(", "),reason:"তারিখ সঠিক নয়"});continue;}
+   if(!title){p.expenses.skip.push({row:row.join(", "),reason:"খরচের খাত নেই"});continue;}
+   if(!Number.isFinite(amt)||amt<=0){p.expenses.skip.push({row:row.join(", "),reason:"টাকার পরিমাণ সঠিক নয়"});continue;}
+   if(isMonthClosed(date.slice(0,7))){p.expenses.skip.push({row:row.join(", "),reason:"মাস বন্ধ আছে"});continue;}
+   const note=ei.note>=0?String(row[ei.note]??"").trim():"";
+   p.expenses.add.push({date,title,category:KNOWN_CAT.includes(note)?note:"অন্যান্য",amount:amt});
+  }
+ }
+ return p;
+}
+window.buildImportPreview=buildImportPreview;
+function showImportPreview(p){
+ window.__importPreview=p;
+ const total=p.customers.add.length+p.customers.update.length+p.meals.add.length+p.meals.replace.length+p.deposits.add.length+p.expenses.add.length;
+ const skipped=[...p.customers.skip.map(s=>["কাস্টমার",s]),...p.meals.skip.map(s=>["মিল",s]),...p.deposits.skip.map(s=>["জমা",s]),...p.expenses.skip.map(s=>["খরচ",s])];
+ const line=(label,n)=>'<div class="row between"><span>'+label+'</span><b>'+bnFontNumber(n)+'</b></div>';
+ const samples=[];
+ p.customers.add.slice(0,3).forEach(c=>samples.push("কাস্টমার (নতুন): "+c.name+" — "+money(c.rate)+"/মিল"));
+ p.customers.update.slice(0,3).forEach(c=>samples.push("কাস্টমার (হালনাগাদ): "+c.name+" — "+money(c.rate)+"/মিল"+(c.oldDue?" — অগ্রিম "+money(c.oldDue):"")));
+ p.meals.add.slice(0,3).forEach(m=>samples.push("মিল (নতুন): "+m.name+" — "+m.date+" — "+bnFontNumber(m.count)+" বেলা"));
+ p.meals.replace.slice(0,3).forEach(m=>samples.push("মিল (বদলাবে): "+m.name+" — "+m.date+" — "+bnFontNumber(m.count)+" বেলা"));
+ p.deposits.add.slice(0,3).forEach(d=>samples.push("জমা: "+d.name+" — "+d.date+" — "+money(d.amount)));
+ p.expenses.add.slice(0,3).forEach(e=>samples.push("খরচ: "+e.title+" — "+e.date+" — "+money(e.amount)));
+ openModal("<h2>আমদানির প্রিভিউ</h2><p class=\"hint\">নিশ্চিত করলেই কেবল ডেটা যোগ হবে। পুরনো ডেটা মুছবে না। এই আমদানি Undo দিয়ে ফেরত আনা যাবে (অ্যাপ খোলা থাকা অবস্থায়)।</p>"+line("নতুন কাস্টমার",p.customers.add.length)+line("হালনাগাদ কাস্টমার",p.customers.update.length)+line("নতুন মিল",p.meals.add.length)+line("বদলে যাবে এমন মিল",p.meals.replace.length)+line("নতুন জমা",p.deposits.add.length)+line("নতুন খরচ",p.expenses.add.length)+line("বাদ পড়া লাইন",skipped.length)+(samples.length?"<b>নমুনা</b>"+samples.map(s=>'<div class="small" style="padding:4px 0">• '+esc(s)+"</div>").join(""):"")+(skipped.length?"<b>বাদ পড়েছে</b>"+skipped.slice(0,10).map(s=>'<div class="small hint" style="padding:4px 0">• '+esc(s[0])+": "+esc(s[1].row)+" — "+esc(s[1].reason)+"</div>").join("")+(skipped.length>10?'<div class="small hint">…আরও '+bnFontNumber(skipped.length-10)+"টি</div>":""):"")+'<div class="actions"><button '+(total?"":"disabled")+' onclick="doFullImport()">নিশ্চিত করুন — ডেটা আমদানি</button><button class="secondary" onclick="closeModal()">বাতিল</button></div>');
+}
+window.doFullImport=function(){
+ const p=window.__importPreview;if(!p)return;
+ for(const nc of p.customers.add){const c=Object.assign({},nc);delete c.__new;db.customers.push(c);}
+ for(const u of p.customers.update){const c=(db.customers||[]).find(x=>String(x.id)===String(u.id));if(c){c.rate=u.rate;c.openingDue=u.oldDue;}}
+ for(const m of p.meals.add.concat(p.meals.replace)){
+  if(!db.meals[m.date])db.meals[m.date]={};
+  db.meals[m.date][m.cid]=m.count;
+  if(!db.mealRates[m.date])db.mealRates[m.date]={};
+  if(db.mealRates[m.date][m.cid]===undefined){const c=(db.customers||[]).find(x=>String(x.id)===String(m.cid));db.mealRates[m.date][m.cid]=Number(c&&c.rate)||0;}
+ }
+ for(const d of p.deposits.add){db.payments.push({id:"P"+Date.now()+Math.floor(Math.random()*1000),cid:d.cid,date:d.date,amount:d.amount,method:d.method||"নগদ"});}
+ for(const e of p.expenses.add){db.expenses=db.expenses||[];db.expenses.push({id:"E"+Date.now()+Math.floor(Math.random()*1000),date:e.date,title:e.title,category:e.category||"অন্যান্য",amount:e.amount});}
+ const n=p.customers.add.length+p.customers.update.length+p.meals.add.length+p.meals.replace.length+p.deposits.add.length+p.expenses.add.length;
+ window.__importPreview=null;window.__importSheets=null;
+ save();closeModal();
+ toast("আমদানি সম্পন্ন: "+n+"টি এন্ট্রি যোগ/হালনাগাদ হয়েছে।");
+};
+window.handleFullImportFile=async function(file){
+ if(!file)return;
+ try{
+  let sheets=null;
+  if(/\.xlsx$/i.test(file.name)){
+   const buf=await file.arrayBuffer();
+   let named;
+   try{named=await parseXLSX(buf);}
+   catch(e){toast("এই .xlsx ফাইলটি পড়া যায়নি। CSV ফাইল ব্যবহার করুন — নিচের \"নমুনা ফাইল ডাউনলোড\" থেকে ফরম্যাট দেখে নিন।");return;}
+   sheets=classifySheets(named);
+   if(!sheets||!Object.keys(sheets).length){toast("ফাইলে চেনা কোনো শিট পাওয়া যায়নি। শিটের নাম Customers / Meals / Deposits / Expenses রাখুন, অথবা CSV ব্যবহার করুন।");return;}
+  }else{
+   const text=await file.text();
+   const rows=parseCSV(text);
+   if(!rows.length||!isHeaderRow(rows[0])){toast("ফাইলের প্রথম লাইনে শিরোনাম নেই (যেমন: নাম, তারিখ, মিল)। শিরোনামসহ ফাইল দিন — নিচের \"নমুনা ফাইল ডাউনলোড\" থেকে ফরম্যাট দেখে নিন।");return;}
+   const type=detectSheetType(rows)||"meals";
+   sheets={};sheets[type]=rows;
+  }
+  window.__importSheets=sheets;
+  showImportPreview(buildImportPreview(sheets));
+ }catch(e){toast("ফাইলটি পড়া যায়নি: "+(e&&e.message||""));}
+};
+function downloadBlob(blob,filename,mime){
+ if(window.MealDownload&&typeof window.MealDownload.saveFile==="function"){
+  const r=new FileReader();
+  r.onload=()=>{try{const d=String(r.result||"");const b64=d.indexOf(",")>=0?d.split(",").slice(1).join(","):d;window.MealDownload.saveFile(b64,filename,mime||"application/octet-stream");}catch(e){downloadBlobFallback(blob,filename);}};
+  r.onerror=()=>downloadBlobFallback(blob,filename);
+  r.readAsDataURL(blob);return true;
+ }
+ return downloadBlobFallback(blob,filename);
+}
+function downloadBlobFallback(blob,filename){
+ try{const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);return true;}catch(e){return false;}
+}
+window.downloadBlob=downloadBlob;
+function csvDownload(filename,rows){
+ const csv="﻿"+rows.map(r=>r.map(x=>'"'+String(x??"").replaceAll('"','""')+'"').join(",")).join("\n");
+ downloadBlob(new Blob([csv],{type:"text/csv;charset=utf-8"}),filename,"text/csv");
+}
+window.downloadImportTemplate=function(type){
+ if(type==="customers")csvDownload("customers-template.csv",[["নাম","প্রতি মিলের দাম","অগ্রিম"],["রহিম",70,0],["করিম",70,100]]);
+ else if(type==="meals")csvDownload("meals-template.csv",[["নাম","তারিখ","মিল"],["রহিম","2026-11-21",2],["করিম","2026-11-21",1]]);
+ else if(type==="deposits")csvDownload("deposits-template.csv",[["নাম","তারিখ","টাকা","পদ্ধতি"],["রহিম","2026-11-21",500,"নগদ"],["করিম","2026-11-21",300,"বিকাশ"]]);
+ else if(type==="expenses")csvDownload("expenses-template.csv",[["তারিখ","খাত","টাকা","বিবরণ"],["2026-11-21","বাজার",1200,""],["2026-11-21","গ্যাস",500,""]]);
+};
+
+/* ---- edit payment / expense ---- */
+let editingPaymentId=null,editingExpenseId=null;
+const _addPaymentD=window.addPayment;
+window.addPayment=function(){
+ if(!editingPaymentId)return _addPaymentD();
+ const date=document.getElementById("payDate").value,cid=document.getElementById("payCustomer").value,amount=+document.getElementById("payAmount").value;
+ if(!date||!cid||amount<=0)return toast("তারিখ, কাস্টমার ও টাকা দিন");
+ const p=(db.payments||[]).find(x=>String(x.id)===String(editingPaymentId));
+ if(!p){cancelPaymentEdit();return;}
+ if(window.guardMonth&&window.guardMonth(date.slice(0,7),"জমা"))return;
+ if(window.guardMonth&&window.guardMonth(p.date.slice(0,7),"জমা"))return;
+ p.date=date;p.cid=cid;p.amount=amount;p.method=document.getElementById("payMethod").value;
+ cancelPaymentEdit();save();toast("পেমেন্ট সংশোধন হয়েছে");
+};
+window.editPayment=function(id){
+ const p=(db.payments||[]).find(x=>String(x.id)===String(id));if(!p)return;
+ if(window.guardMonth&&window.guardMonth(p.date.slice(0,7),"জমা"))return;
+ editingPaymentId=id;
+ document.getElementById("payDate").value=p.date;
+ document.getElementById("payCustomer").value=p.cid;
+ document.getElementById("payAmount").value=p.amount;
+ document.getElementById("payMethod").value=p.method||"নগদ";
+ const b=document.getElementById("payAddBtn");if(b)b.textContent="সংশোধন সংরক্ষণ";
+ const c=document.getElementById("cancelPayEdit");if(c)c.classList.remove("hidden");
+ go("payments");
+};
+window.cancelPaymentEdit=function(){
+ editingPaymentId=null;
+ const b=document.getElementById("payAddBtn");if(b)b.textContent="পেমেন্ট যোগ";
+ const c=document.getElementById("cancelPayEdit");if(c)c.classList.add("hidden");
+ document.getElementById("payAmount").value="";
+};
+const _addExpenseD=window.addExpense;
+window.addExpense=function(){
+ if(!editingExpenseId)return _addExpenseD();
+ const date=document.getElementById("expenseDate").value,title=document.getElementById("expenseTitle").value.trim(),amount=+document.getElementById("expenseAmount").value;
+ if(!date||!title||amount<=0)return toast("তারিখ, বিবরণ ও সঠিক টাকা দিন");
+ const e=(db.expenses||[]).find(x=>String(x.id)===String(editingExpenseId));
+ if(!e){cancelExpenseEdit();return;}
+ if(window.guardMonth&&window.guardMonth(date.slice(0,7),"খরচ"))return;
+ if(window.guardMonth&&window.guardMonth(e.date.slice(0,7),"খরচ"))return;
+ e.date=date;e.title=title;e.category=document.getElementById("expenseCategory").value;e.amount=amount;
+ cancelExpenseEdit();save();toast("খরচ সংশোধন হয়েছে");
+};
+window.editExpense=function(id){
+ const e=(db.expenses||[]).find(x=>String(x.id)===String(id));if(!e)return;
+ if(window.guardMonth&&window.guardMonth(e.date.slice(0,7),"খরচ"))return;
+ editingExpenseId=id;
+ document.getElementById("expenseDate").value=e.date;
+ document.getElementById("expenseTitle").value=e.title;
+ document.getElementById("expenseCategory").value=e.category||"অন্যান্য";
+ document.getElementById("expenseAmount").value=e.amount;
+ const b=document.getElementById("expAddBtn");if(b)b.textContent="সংশোধন সংরক্ষণ";
+ const c=document.getElementById("cancelExpEdit");if(c)c.classList.remove("hidden");
+ go("expenses");
+};
+window.cancelExpenseEdit=function(){
+ editingExpenseId=null;
+ const b=document.getElementById("expAddBtn");if(b)b.textContent="খরচ যোগ";
+ const c=document.getElementById("cancelExpEdit");if(c)c.classList.add("hidden");
+ document.getElementById("expenseTitle").value="";document.getElementById("expenseAmount").value="";
+};
+
+/* ---- import UI injection + bill wiring ---- */
+function injectImportUI(){
+ const box=document.querySelector("#backup .box");
+ if(!box||document.getElementById("importFileInput"))return;
+ const div=document.createElement("div");
+ div.innerHTML='<hr><b>ডেটা আমদানি (CSV / Excel)</b><p class="hint">CSV বা .xlsx ফাইল থেকে কাস্টমার, মিল, জমা ও খরচ আমদানি করুন। আমদানির আগে প্রিভিউ দেখে নিশ্চিত করতে হবে।</p>'
+ +'<label class="secondary" style="padding:10px;border-radius:9px;display:inline-block">ফাইল বেছে নিন <input id="importFileInput" type="file" accept=".csv,.xlsx" style="display:none" onchange="handleFullImportFile(this.files[0]);this.value=\'\'"></label> '
+ +'<span class="hint">নমুনা: </span>'
+ +'<button class="secondary" onclick="downloadImportTemplate(\'customers\')">কাস্টমার</button> '
+ +'<button class="secondary" onclick="downloadImportTemplate(\'meals\')">মিল</button> '
+ +'<button class="secondary" onclick="downloadImportTemplate(\'deposits\')">জমা</button> '
+ +'<button class="secondary" onclick="downloadImportTemplate(\'expenses\')">খরচ</button>'
+ +'<p id="importStatus" class="hint"></p>';
+ box.appendChild(div);
+}
+function initBatchD(){
+ injectImportUI();
+ const bc=document.getElementById("billCustomer"),bm=document.getElementById("billMonth");
+ if(bc)bc.addEventListener("change",renderBill);
+ if(bm)bm.addEventListener("change",renderBill);
+ renderBill();
+}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBatchD);else initBatchD();
+})();
