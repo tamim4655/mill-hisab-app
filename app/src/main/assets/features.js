@@ -239,6 +239,7 @@ const LOCAL_KEY="mill_hisab_auto_backup_local_v1";
 function saveSnapshot(){if(typeof db==="undefined"||!db||!Array.isArray(db.customers))return;let payload="";try{payload=JSON.stringify(db);}catch(e){return;}try{if(window.AndroidBridge&&typeof AndroidBridge.saveAutoBackup==="function")AndroidBridge.saveAutoBackup(payload);else localStorage.setItem(LOCAL_KEY,JSON.stringify({at:new Date().toISOString(),data:db}));}catch(e){try{localStorage.setItem(LOCAL_KEY,JSON.stringify({at:new Date().toISOString(),data:db}));}catch(ignore){}}refreshStatus();}
 function refreshStatus(){const el=document.getElementById("autoBackupStatus");if(!el)return;let label="";try{if(window.AndroidBridge&&typeof AndroidBridge.getAutoBackupInfo==="function")label=AndroidBridge.getAutoBackupInfo()||"এখনো তৈরি হয়নি";else{const x=JSON.parse(localStorage.getItem(LOCAL_KEY)||"null");label=x?.at?new Date(x.at).toLocaleString("bn-BD"):"এখনো তৈরি হয়নি";}}catch(e){label="তথ্য পাওয়া যায়নি";}el.textContent="সর্বশেষ অটো ব্যাকআপ: "+label;}
 window.refreshAutoBackupStatus=refreshStatus;
+window.saveSnapshot=saveSnapshot;
 window.restoreLatestAutoBackup=function(){let raw="";try{raw=window.AndroidBridge&&typeof AndroidBridge.getLatestAutoBackup==="function"?AndroidBridge.getLatestAutoBackup():"";}catch(e){}let data=null;try{if(raw)data=JSON.parse(raw);else{const x=JSON.parse(localStorage.getItem(LOCAL_KEY)||"null");data=x?.data||null;}}catch(e){}if(!data||!Array.isArray(data.customers)||!data.meals||!Array.isArray(data.payments))return alert("কোনো বৈধ অটো ব্যাকআপ পাওয়া যায়নি।");if(!confirm("সর্বশেষ অটো ব্যাকআপ ফিরিয়ে আনবেন? বর্তমান হিসাব ব্যাকআপের তথ্য দিয়ে প্রতিস্থাপিত হবে।"))return;data.expenses=Array.isArray(data.expenses)?data.expenses:[];db=data;save();alert("অটো ব্যাকআপ সফলভাবে ফিরিয়ে আনা হয়েছে।");};
 const previousSave=window.save;window.save=function(){const result=previousSave.apply(this,arguments);saveSnapshot();return result;};
 saveSnapshot();
@@ -454,6 +455,8 @@ function injectSheetUI(){
  +'<label style="display:block;margin:8px 0">ব্যাকআপ কি<br><input id="sheetKeyInput" type="password" placeholder="আপনার গোপন কি" value="'+esc(db.sheetKey||'')+'" style="width:100%"></label>'
  +'<div class="row"><button onclick="sheetSaveSettings()">সেটিংস সংরক্ষণ</button><button class="secondary" onclick="sheetPing()">সংযোগ পরীক্ষা করুন</button></div>'
  +'<div class="row" style="margin-top:8px"><button onclick="sheetBackup()">এখনই ব্যাকআপ নিন</button><button class="secondary" onclick="sheetRestore()">Sheet থেকে ফিরিয়ে আনুন</button></div>'
+ +'<div class="row" style="margin-top:8px"><button class="secondary" onclick="sheetAutoPull({manual:true})">Sheet থেকে মিল নিন</button></div>'
+ +'<p class="hint">Sheet-এ নতুন মিল থাকলে (যেমন বন্ধ করা মিল) এখান থেকে নিন — ফোনের হিসাব বদলাবে না, শুধু নতুন মিল যোগ হবে। অ্যাপ খুললেই এটি নিজে থেকেও চলে।</p>'
  +'<p id="sheetStatus" class="hint"></p>';
  box.appendChild(div);
  if(db.sheetLastBackup)sheetSetMsg("শেষ Sheet ব্যাকআপ: "+fmtSheetDT(db.sheetLastBackup));
@@ -1047,4 +1050,122 @@ window.saveVoiceMeals=function(){
  window.__voicePending=null;save();closeModal();
  toast("ভয়েসে মিল সংরক্ষণ হয়েছে: "+saved+" জন"+(skipped.length?"। বাদ: "+skipped.join(", "):""));
 };
+})();
+
+/* Batch F — Sheet auto-pull on open (meal-off merge by customer NAME).
+   Muse updates the shared Sheet backup (e.g. a "don't give food" meal set
+   to 0); the app pulls only NEW meal records when it opens, after unlock.
+   Meals only — never deposits, expenses, customers, closed months or
+   settings. Local data always wins on conflict. Snapshot first (undo). */
+(function(){
+"use strict";
+let _pullRunning=false,_pullStarted=false;
+
+function _isMonthClosed(m){return (db.closedMonths||[]).some(function(x){return x&&x.month===m;});}
+
+/* Merge one Sheet backup's meals (v9 array format) into local db.meals
+   (object format). Sheet customers are matched to local customers by
+   trimmed NAME — the two apps use different customer IDs. Adds only
+   records the local customer lacks for that date; returns the count. */
+function mergeSheetMeals(data){
+ if(!data||!Array.isArray(data.customers)||!Array.isArray(data.meals))return 0;
+ const sheetNameByCid={};
+ data.customers.forEach(function(c){
+  if(!c)return;
+  const id=String(c.id||"").trim();
+  const nm=String(c.name||"").trim();
+  if(id&&nm)sheetNameByCid[id]=nm;
+ });
+ const localByName={};
+ (db.customers||[]).forEach(function(c){
+  const nm=String(c&&c.name||"").trim();
+  if(nm&&!localByName[nm])localByName[nm]=c;
+ });
+ let added=0;
+ data.meals.forEach(function(m){
+  if(!m||typeof m.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(m.date))return;
+  const n=Number(m.count);
+  if(!Number.isFinite(n)||n<0)return;
+  const nm=sheetNameByCid[String(m.cid||"").trim()];
+  if(!nm)return;
+  const c=localByName[nm];
+  if(!c)return;
+  if(c.active===false)return;
+  if(c.startDate&&m.date<c.startDate)return;
+  if(typeof isPaused==="function"&&isPaused(c,m.date))return;
+  if(_isMonthClosed(m.date.slice(0,7)))return;
+  if(!db.meals)db.meals={};
+  if(!db.meals[m.date])db.meals[m.date]={};
+  if(db.meals[m.date][c.id]!==undefined)return;
+  db.meals[m.date][c.id]=n;
+  if(m.rate!==undefined&&Number.isFinite(Number(m.rate))){
+   if(!db.mealRates)db.mealRates={};
+   if(!db.mealRates[m.date])db.mealRates[m.date]={};
+   if(db.mealRates[m.date][c.id]===undefined)db.mealRates[m.date][c.id]=Number(m.rate);
+  }
+  added++;
+ });
+ return added;
+}
+window.mergeSheetMeals=mergeSheetMeals;
+
+/* Fetch the latest Sheet backup and merge only new meal records.
+   opts.manual=true when the user tapped "Sheet থেকে মিল নিন". */
+window.sheetAutoPull=async function(opts){
+ opts=opts||{};
+ if(_pullRunning)return 0;
+ if(!db||typeof db.sheetUrl!=="string"||!db.sheetUrl.trim()||!db.sheetKey){
+  if(opts.manual)toast("আগে Google Sheet সেটিংসে URL আর কি বসান।");
+  return 0;
+ }
+ _pullRunning=true;
+ try{
+  const r=await fetch(db.sheetUrl+(db.sheetUrl.includes("?")?"&":"?")+"action=latest&key="+encodeURIComponent(db.sheetKey||""));
+  if(!r.ok)throw new Error("http"+r.status);
+  const j=await r.json();
+  if(!j||!j.ok||!j.data||!Array.isArray(j.data.customers)||!Array.isArray(j.data.meals)){
+   toast("Sheet থেকে মিল আনা যায়নি — ইন্টারনেট বা সেটিংস দেখুন।");
+   return 0;
+  }
+  if(typeof window.saveSnapshot==="function")window.saveSnapshot();
+  const added=mergeSheetMeals(j.data);
+  if(added>0){
+   save();
+   if(typeof render==="function")render();
+   toast("Sheet থেকে "+bnFontNumber(added)+"টা মিল নেওয়া হয়েছে");
+  }else{
+   toast("নতুন কিছু পাওয়া যায়নি");
+  }
+  return added;
+ }catch(e){
+  toast("Sheet থেকে মিল আনা যায়নি — ইন্টারনেট বা সেটিংস দেখুন।");
+  return 0;
+ }finally{
+  _pullRunning=false;
+ }
+};
+
+/* Run the pull once, only after the PIN/biometric lock is gone.
+   Covers: no PIN (lock already hidden at load), PIN unlock, and
+   biometric unlock (both hide #pinLock). Never blocks the UI. */
+function _pullWhenUnlocked(){
+ if(_pullStarted)return;
+ const lock=document.getElementById("pinLock");
+ if(lock&&!lock.classList.contains("hidden"))return;
+ _pullStarted=true;
+ window.sheetAutoPull();
+}
+function initSheetAutoPull(){
+ if(typeof window.unlockApp==="function"){
+  const _u=window.unlockApp;
+  window.unlockApp=function(){_u();_pullWhenUnlocked();};
+ }
+ const lock=document.getElementById("pinLock");
+ if(lock&&typeof MutationObserver==="function"){
+  new MutationObserver(function(){_pullWhenUnlocked();}).observe(lock,{attributes:true,attributeFilter:["class"]});
+ }
+ if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",_pullWhenUnlocked);
+ else _pullWhenUnlocked();
+}
+initSheetAutoPull();
 })();
