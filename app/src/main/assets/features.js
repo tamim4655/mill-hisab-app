@@ -342,3 +342,121 @@ window.report=function(){prevReportB();updateCloseMonthBtn();};
 function initBatchB(){ensureToastModal();updateCloseMonthBtn();}
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBatchB);else initBatchB();
 })();
+
+/* Batch C — Google Sheets backup client (settings EMPTY by default; user enters own URL/key). */
+(function(){
+"use strict";
+function fmtSheetDT(iso){try{const d=new Date(iso);return d.toLocaleDateString("bn-BD",{day:"numeric",month:"long",year:"numeric"})+" "+d.toLocaleTimeString("bn-BD",{hour:"numeric",minute:"2-digit"});}catch(e){return iso||"";}}
+function sheetSetMsg(msg){const el=document.getElementById("sheetStatus");if(el)el.textContent=msg;}
+function sheetNeedUrl(){if(!db.sheetUrl){toast("আগে Apps Script URL বসান।");return true;}return false;}
+
+function toSheetPayload(src){
+ const d=JSON.parse(JSON.stringify(src||{}));
+ const customers=(d.customers||[]).map(c=>({id:c.id,name:c.name,rate:Number(c.rate)||0,openingDue:Number(c.openingDue)||0,archived:c.active===false,start:c.startDate||"",pauseFrom:c.pauseFrom||"",pauseTo:c.pauseTo||""}));
+ const meals=[];
+ const rates=d.mealRates||{};
+ Object.keys(d.meals||{}).forEach(date=>{
+  const day=d.meals[date]||{};
+  Object.keys(day).forEach(cid=>{
+   const count=Number(day[cid]);
+   if(!Number.isFinite(count))return;
+   const cust=(d.customers||[]).find(x=>String(x.id)===String(cid));
+   meals.push({id:date+"_"+cid,cid,date,count,rate:Number((rates[date]||{})[cid])||Number(cust&&cust.rate)||0});
+  });
+ });
+ const deposits=(d.payments||[]).map(p=>({id:p.id,cid:p.cid,date:p.date,amount:Number(p.amount)||0,method:p.method||"নগদ"}));
+ const expenses=(d.expenses||[]).map(e=>({id:e.id,date:e.date,title:e.title,category:e.category||"",amount:Number(e.amount)||0}));
+ return {business:d.business||"মিল হিসাব",customers,meals,deposits,expenses,closedMonths:d.closedMonths||[],mealRates:d.mealRates||{},defaultsFrom:"2026-11"};
+}
+function fromSheetData(data){
+ if(!data||!Array.isArray(data.customers)||!Array.isArray(data.meals)||!Array.isArray(data.deposits))throw new Error("bad backup");
+ const meals={},mealRates={};
+ data.meals.forEach(m=>{
+  if(!m||!m.date||!m.cid)return;
+  const n=Number(m.count);
+  if(!Number.isFinite(n))return;
+  if(!meals[m.date])meals[m.date]={};
+  meals[m.date][m.cid]=n;
+  if(m.rate!==undefined){if(!mealRates[m.date])mealRates[m.date]={};mealRates[m.date][m.cid]=Number(m.rate)||0;}
+ });
+ const customers=data.customers.map(c=>{
+  const o={id:c.id,name:c.name,rate:Number(c.rate)||0,openingDue:Number(c.openingDue)||0,active:c.archived?false:true,startDate:c.start||""};
+  if(c.pauseFrom)o.pauseFrom=c.pauseFrom;
+  if(c.pauseTo)o.pauseTo=c.pauseTo;
+  return o;
+ });
+ return {
+  business:data.business||"মিল হিসাব",
+  customers,
+  meals,
+  mealRates:data.mealRates||mealRates,
+  payments:(data.deposits||[]).map(x=>({id:x.id,cid:x.cid,date:x.date,amount:Number(x.amount)||0,method:x.method||"নগদ"})),
+  expenses:(data.expenses||[]).map(e=>({id:e.id,date:e.date,title:e.title,category:e.category||"",amount:Number(e.amount)||0})),
+  closedMonths:data.closedMonths||[]
+ };
+}
+window.toSheetPayload=toSheetPayload;
+window.fromSheetData=fromSheetData;
+
+window.sheetSaveSettings=function(){
+ db.sheetUrl=(document.getElementById("sheetUrlInput").value||"").trim();
+ db.sheetKey=document.getElementById("sheetKeyInput").value||"";
+ save();sheetSetMsg("Google Sheet সেটিংস সংরক্ষণ হয়েছে");toast("Google Sheet সেটিংস সংরক্ষণ হয়েছে");
+};
+window.sheetPing=async function(){
+ if(sheetNeedUrl())return;sheetSetMsg("সংযোগ পরীক্ষা করা হচ্ছে…");
+ try{
+  const r=await fetch(db.sheetUrl+(db.sheetUrl.includes("?")?"&":"?")+"action=ping");
+  if(!r.ok)throw Error("http"+r.status);
+  const j=await r.json();
+  if(j&&j.ok)sheetSetMsg("সংযোগ ঠিক আছে — Script কাজ করছে।");else sheetSetMsg("Script সাড়া দিলেও সংযোগ ঠিক হয়নি। URL দেখুন।");
+ }catch(e){sheetSetMsg("সংযোগ হয়নি — ইন্টারনেট নেই বা Script URL ভুল। Deploy করা আছে কি না দেখুন।");}
+};
+window.sheetBackup=async function(){
+ if(sheetNeedUrl())return;sheetSetMsg("ব্যাকআপ পাঠানো হচ্ছে…");
+ try{
+  const payload=toSheetPayload(db);
+  const r=await fetch(db.sheetUrl,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({action:"backup",key:db.sheetKey,data:payload,meta:{business:payload.business,updatedAt:new Date().toISOString()}})});
+  if(!r.ok)throw Error("http"+r.status);
+  const j=await r.json();
+  if(j&&j.ok){db.sheetLastBackup=new Date().toISOString();save();const c=j.counts||{};sheetSetMsg("ব্যাকআপ হয়েছে — "+fmtSheetDT(db.sheetLastBackup)+" · "+bnFontNumber(c.customers||0)+" কাস্টমার · "+bnFontNumber(c.meals||0)+" মিল · "+bnFontNumber(c.deposits||0)+" জমা · "+bnFontNumber(c.expenses||0)+" খরচ");}
+  else if(j&&j.error==="bad_key"){sheetSetMsg("ব্যাকআপ কি মেলেনি। সেটিংসে সঠিক কি লিখুন।");}
+  else{sheetSetMsg("ব্যাকআপ হয়নি — Script থেকে সঠিক উত্তর আসেনি।");}
+ }catch(e){sheetSetMsg("ব্যাকআপ হয়নি — ইন্টারনেট নেই বা Script URL ভুল।");}
+};
+window.sheetRestore=async function(){
+ if(sheetNeedUrl())return;
+ const ok=await askYesNo("Sheet থেকে ফেরত আনবেন?","Sheet-এর শেষ ব্যাকআপ দিয়ে ফোনের বর্তমান ডেটা প্রতিস্থাপন করবেন? আগে JSON ব্যাকআপ ডাউনলোড করে রাখা ভালো।");
+ if(!ok)return;
+ sheetSetMsg("Sheet থেকে ব্যাকআপ আনা হচ্ছে…");
+ try{
+  const r=await fetch(db.sheetUrl+(db.sheetUrl.includes("?")?"&":"?")+"action=latest&key="+encodeURIComponent(db.sheetKey||""));
+  if(!r.ok)throw Error("http"+r.status);
+  const j=await r.json();
+  if(j&&j.error==="bad_key"){sheetSetMsg("ব্যাকআপ কি মেলেনি। সেটিংসে সঠিক কি লিখুন।");return;}
+  if(j&&j.error==="no_backup"){sheetSetMsg("Sheet-এ এখনো কোনো ব্যাকআপ নেই। আগে \"এখনই ব্যাকআপ নিন\" চাপুন।");return;}
+  if(!j||!j.ok||!j.data){sheetSetMsg("Sheet থেকে ব্যাকআপ আনা যায়নি।");return;}
+  let res;try{res=fromSheetData(j.data);}catch(e){sheetSetMsg("Sheet-এর ব্যাকআপটি সঠিক নয় — ফেরত আনা হয়নি।");return;}
+  const _su=db.sheetUrl,_sk=db.sheetKey,_sl=db.sheetLastBackup;
+  db=res;db.sheetUrl=_su;db.sheetKey=_sk;db.sheetLastBackup=_sl;
+  save();go("home");toast("Sheet থেকে ব্যাকআপ ফেরত আনা হয়েছে।");
+ }catch(e){sheetSetMsg("ফেরত আনা যায়নি — ইন্টারনেট নেই বা Script URL ভুল।");}
+};
+
+function injectSheetUI(){
+ const box=document.querySelector("#backup .box");
+ if(!box||document.getElementById("sheetUrlInput"))return;
+ if(typeof db.sheetUrl!=="string")db.sheetUrl="";
+ if(typeof db.sheetKey!=="string")db.sheetKey="";
+ const div=document.createElement("div");
+ div.innerHTML='<hr><b>Google Sheet ব্যাকআপ</b><p class="hint">নিজের Google Sheet-এ ব্যাকআপ রাখুন। Apps Script Web App URL আর ব্যাকআপ কি বসান — খালি থাকলে Sheet ব্যাকআপ চলবে না।</p>'
+ +'<label style="display:block;margin:8px 0">Apps Script Web App URL<br><input id="sheetUrlInput" type="url" inputmode="url" placeholder="https://script.google.com/macros/s/.../exec" value="'+esc(db.sheetUrl||'')+'" style="width:100%"></label>'
+ +'<label style="display:block;margin:8px 0">ব্যাকআপ কি<br><input id="sheetKeyInput" type="password" placeholder="আপনার গোপন কি" value="'+esc(db.sheetKey||'')+'" style="width:100%"></label>'
+ +'<div class="row"><button onclick="sheetSaveSettings()">সেটিংস সংরক্ষণ</button><button class="secondary" onclick="sheetPing()">সংযোগ পরীক্ষা করুন</button></div>'
+ +'<div class="row" style="margin-top:8px"><button onclick="sheetBackup()">এখনই ব্যাকআপ নিন</button><button class="secondary" onclick="sheetRestore()">Sheet থেকে ফিরিয়ে আনুন</button></div>'
+ +'<p id="sheetStatus" class="hint"></p>';
+ box.appendChild(div);
+ if(db.sheetLastBackup)sheetSetMsg("শেষ Sheet ব্যাকআপ: "+fmtSheetDT(db.sheetLastBackup));
+}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",injectSheetUI);else injectSheetUI();
+})();
