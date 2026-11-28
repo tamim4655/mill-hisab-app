@@ -8,7 +8,22 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.Context;
+import android.Manifest;
+import android.app.DownloadManager;
+import android.content.ContentValues;
 import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.util.Base64;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.widget.Toast;
+import java.io.OutputStream;
+import java.util.ArrayList;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -39,6 +54,11 @@ import java.util.Locale;
 public class MainActivity extends FragmentActivity {
     private WebView webView;
     private static final int REQUEST_NOTIFICATIONS = 8102;
+    private static final int REQUEST_RECORD_AUDIO = 8104;
+    private static final int REQUEST_FILE_CHOOSER = 8105;
+    private ValueCallback<Uri[]> fileChooserCallback;
+    private SpeechRecognizer speechRecognizer;
+    private boolean voiceStartPending = false;
     private static final String CHANNEL_ID = "mill_hisab_due_reminders";
     private String pendingTitle;
     private String pendingMessage;
@@ -166,6 +186,125 @@ public class MainActivity extends FragmentActivity {
         }
     }
 
+    private class VoiceBridge {
+        @JavascriptInterface
+        public void startListening() {
+            runOnUiThread(() -> startVoiceRecognition());
+        }
+
+        @JavascriptInterface
+        public void stopListening() {
+            runOnUiThread(() -> stopVoiceRecognition());
+        }
+    }
+
+    private class DownloadBridge {
+        @JavascriptInterface
+        public void saveFile(String base64, String filename, String mime) {
+            String safeName = (filename == null || filename.trim().isEmpty()) ? "meal-hisab-download" : filename;
+            String safeMime = (mime == null || mime.trim().isEmpty()) ? "application/octet-stream" : mime;
+            try {
+                byte[] bytes = Base64.decode(base64 == null ? "" : base64, Base64.DEFAULT);
+                boolean ok = false;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri != null) {
+                        OutputStream out = getContentResolver().openOutputStream(uri);
+                        if (out != null) { out.write(bytes); out.flush(); out.close(); ok = true; }
+                    }
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir != null) {
+                        if (!dir.exists()) dir.mkdirs();
+                        File target = new File(dir, safeName);
+                        FileOutputStream out = new FileOutputStream(target);
+                        out.write(bytes); out.flush(); out.close(); ok = true;
+                    }
+                }
+                final boolean done = ok;
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        done ? "ফাইল সংরক্ষণ হয়েছে: " + safeName : "ফাইল সংরক্ষণ হয়নি",
+                        Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "ফাইল সংরক্ষণ হয়নি", Toast.LENGTH_LONG).show());
+            }
+        }
+    }
+
+    private void startVoiceRecognition() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            voiceStartPending = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_RECORD_AUDIO);
+            return;
+        }
+        if (speechRecognizer == null) {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle params) {}
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onRmsChanged(float rmsdB) {}
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onPartialResults(Bundle partialResults) {}
+                @Override public void onEvent(int eventType, Bundle params) {}
+                @Override public void onResults(Bundle results) {
+                    ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    String text = (list != null && !list.isEmpty()) ? list.get(0) : "";
+                    callVoiceResult(text);
+                }
+                @Override public void onError(int error) {
+                    String code;
+                    switch (error) {
+                        case SpeechRecognizer.ERROR_NO_MATCH: code = "ERROR_NO_MATCH"; break;
+                        case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: code = "ERROR_SPEECH_TIMEOUT"; break;
+                        case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: code = "ERROR_INSUFFICIENT_PERMISSIONS"; break;
+                        case SpeechRecognizer.ERROR_NETWORK: code = "ERROR_NETWORK"; break;
+                        case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: code = "ERROR_NETWORK_TIMEOUT"; break;
+                        case SpeechRecognizer.ERROR_SERVER: code = "ERROR_SERVER"; break;
+                        case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: code = "ERROR_RECOGNIZER_BUSY"; break;
+                        case SpeechRecognizer.ERROR_AUDIO: code = "ERROR_AUDIO"; break;
+                        default: code = "ERROR_CLIENT"; break;
+                    }
+                    callVoiceError(code);
+                }
+            });
+        }
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD");
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        try { speechRecognizer.startListening(intent); }
+        catch (Exception e) { callVoiceError("ERROR_CLIENT"); }
+    }
+
+    private void stopVoiceRecognition() {
+        if (speechRecognizer != null) {
+            try { speechRecognizer.stopListening(); } catch (Exception ignored) { }
+            try { speechRecognizer.cancel(); } catch (Exception ignored) { }
+            try { speechRecognizer.destroy(); } catch (Exception ignored) { }
+            speechRecognizer = null;
+        }
+    }
+
+    private String jsString(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
+    }
+
+    private void callVoiceResult(String text) {
+        if (webView == null) return;
+        webView.post(() -> webView.evaluateJavascript("window.__voiceResult && window.__voiceResult(\"" + jsString(text) + "\")", null));
+    }
+
+    private void callVoiceError(String code) {
+        if (webView == null) return;
+        webView.post(() -> webView.evaluateJavascript("window.__voiceError && window.__voiceError(\"" + code + "\")", null));
+    }
+
     private void scheduleReminder(int hour, int minute) {
         SharedPreferences p = getSharedPreferences("mill_hisab_reminders", MODE_PRIVATE);
         p.edit().putBoolean("enabled", true).putInt("hour", Math.max(0, Math.min(23, hour)))
@@ -276,6 +415,33 @@ public class MainActivity extends FragmentActivity {
             pendingTitle = null;
             pendingMessage = null;
         }
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && voiceStartPending) {
+                voiceStartPending = false;
+                startVoiceRecognition();
+            } else {
+                voiceStartPending = false;
+                if (webView != null) webView.evaluateJavascript("window.__voiceError && window.__voiceError('not-allowed')", null);
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_FILE_CHOOSER) {
+            if (fileChooserCallback != null) {
+                Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                fileChooserCallback.onReceiveValue(results);
+                fileChooserCallback = null;
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopVoiceRecognition();
+        super.onDestroy();
     }
 
     @Override
@@ -300,14 +466,40 @@ public class MainActivity extends FragmentActivity {
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(true);
+        settings.setAllowUniversalAccessFromFileURLs(true);
+        settings.setAllowFileAccessFromFileURLs(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setSupportMultipleWindows(false);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         webView.addJavascriptInterface(new PrintBridge(), "AndroidPrint");
         webView.addJavascriptInterface(new AppBridge(), "AndroidBridge");
+        webView.addJavascriptInterface(new VoiceBridge(), "MealVoice");
+        webView.addJavascriptInterface(new DownloadBridge(), "MealDownload");
         webView.setWebViewClient(new WebViewClient());
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url == null || url.startsWith("blob:")) return;
+            try {
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                req.setMimeType(mimetype);
+                req.addRequestHeader("User-Agent", userAgent);
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,
+                        URLUtil.guessFileName(url, contentDisposition, mimetype));
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm != null) dm.enqueue(req);
+            } catch (Exception ignored) { }
+        });
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                if (fileChooserCallback != null) fileChooserCallback.onReceiveValue(null);
+                fileChooserCallback = filePathCallback;
+                Intent intent = fileChooserParams.createIntent();
+                try { startActivityForResult(intent, REQUEST_FILE_CHOOSER); } catch (Exception e) { fileChooserCallback = null; return false; }
+                return true;
+            }
+        });
         setContentView(webView);
         restoreReminderSchedule();
         webView.loadUrl("file:///android_asset/index.html");
