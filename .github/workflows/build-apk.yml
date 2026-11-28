@@ -50,9 +50,6 @@ jobs:
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
 
-      - name: Print Android signing fingerprints
-        run: gradle --no-daemon signingReport
-
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
